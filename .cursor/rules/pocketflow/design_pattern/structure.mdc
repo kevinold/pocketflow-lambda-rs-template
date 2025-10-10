@@ -1,0 +1,139 @@
+---
+description: Guidelines for using PocketFlow, Design Pattern, Structured Output
+globs:
+alwaysApply: false
+---
+# Structured Output
+
+In many use cases, you may want the LLM to output a specific structure, such as a list or a dictionary with predefined keys.
+
+There are several approaches to achieve a structured output:
+- **Prompting** the LLM to strictly return a defined structure.
+- Using LLMs that natively support **schema enforcement**.
+- **Post-processing** the LLM's response to extract structured content.
+
+In practice, **Prompting** is simple and reliable for modern LLMs.
+
+### Example Use Cases
+
+- Extracting Key Information
+
+```yaml
+product:
+  name: Widget Pro
+  price: 199.99
+  description: |
+    A high-quality widget designed for professionals.
+    Recommended for advanced users.
+```
+
+- Summarizing Documents into Bullet Points
+
+```yaml
+summary:
+  - This product is easy to use.
+  - It is cost-effective.
+  - Suitable for all skill levels.
+```
+
+- Generating Configuration Files
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8080
+  ssl: true
+```
+
+## Prompt Engineering
+
+When prompting the LLM to produce **structured** output:
+1. **Wrap** the structure in code fences (e.g., `yaml`).
+2. **Validate** that all required fields exist (and let `Node` handles retry).
+
+### Example Text Summarization
+
+```rust
+use serde::Deserialize;
+use serde_yaml;
+use std::error::Error;
+
+// Assume Node trait and call_llm function are defined.
+
+#[derive(Deserialize, Debug)]
+struct StructuredSummary {
+    summary: Vec<String>,
+}
+
+struct SummarizeNode;
+
+impl Node for SummarizeNode {
+    // For simplicity, assume prep_res is the text to summarize.
+    fn exec(&self, prep_res: String) -> Result<StructuredSummary, Box<dyn Error>> {
+        let prompt = format!(
+            r#"
+Please summarize the following text as YAML, with exactly 3 bullet points
+
+{}
+
+Now, output:
+```yaml
+summary:
+  - bullet 1
+  - bullet 2
+  - bullet 3
+```"#,
+            prep_res
+        );
+
+        let response = call_llm(&prompt)?;
+        let yaml_str = response
+            .split("```yaml")
+            .nth(1)
+            .and_then(|s| s.split("```").next())
+            .unwrap_or("")
+            .trim();
+
+        // Deserializing with serde automatically validates the structure.
+        // If parsing fails, an error is returned, which the Node runner can use to trigger a retry.
+        let structured_result: StructuredSummary = serde_yaml::from_str(yaml_str)?;
+
+        // You can add further validation with `assert!` or by returning an `Err`.
+        if structured_result.summary.len() != 3 {
+            return Err("Summary does not contain exactly 3 bullet points".into());
+        }
+
+        Ok(structured_result)
+    }
+}
+```
+
+> Besides using `assert!` macros, the primary way to validate schemas in Rust is by defining structs and using a deserialization library like [serde](https://serde.rs/) with a format-specific crate like [serde_yaml](https://github.com/dtolnay/serde-yaml). If deserialization succeeds, the basic structure is correct.
+{: .note }
+
+### Why YAML instead of JSON?
+
+Current LLMs struggle with escaping. YAML is easier with strings since they don't always need quotes.
+
+**In JSON**
+
+```json
+{
+  "dialogue": "Alice said: \"Hello Bob.\\nHow are you?\\nI am good.\""
+}
+```
+
+- Every double quote inside the string must be escaped with `\"`.
+- Each newline in the dialogue must be represented as `\n`.
+
+**In YAML**
+
+```yaml
+dialogue: |
+  Alice said: "Hello Bob.
+  How are you?
+  I am good."
+```
+
+- No need to escape interior quotes—just place the entire text under a block literal (`|`).
+- Newlines are naturally preserved without needing `\n`.

@@ -1,0 +1,113 @@
+---
+description: Guidelines for using PocketFlow, Design Pattern, Map Reduce
+globs:
+alwaysApply: false
+---
+# Map Reduce
+
+MapReduce is a design pattern suitable when you have either:
+- Large input data (e.g., multiple files to process), or
+- Large output data (e.g., multiple forms to fill)
+
+and there is a logical way to break the task into smaller, ideally independent parts.
+
+
+
+You first break down the task using [BatchNode](../core_abstraction/batch.md) in the map phase, followed by aggregation in the reduce phase.
+
+### Example: Document Summarization
+
+```rust
+use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+// Assume BatchNode, Node, Flow traits/structs and a `call_llm` function are defined.
+// SharedStore is a type alias for HashMap<String, Value>.
+type SharedStore = HashMap<String, Value>;
+
+// --- Map Phase: Summarize each file individually ---
+struct SummarizeAllFiles;
+
+impl BatchNode for SummarizeAllFiles {
+    // Each item to process is a (filename, content) tuple.
+    type Item = (String, String);
+    // The result of processing one item is a (filename, summary) tuple.
+    type ExecResult = (String, String);
+
+    fn prep(&self, shared: &SharedStore) -> Vec<Self::Item> {
+        // e.g. shared["files"] = {"file1.txt": "content1", ...}
+        let files_dict = shared.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        // Return a Vec of tuples for the `exec` method.
+        files_dict.into_iter()
+            .map(|(k, v)| (k, v.as_str().unwrap_or("").to_string()))
+            .collect()
+    }
+
+    fn exec(&self, one_file: Self::Item) -> Self::ExecResult {
+        let (filename, file_content) = one_file;
+        let prompt = format!("Summarize the following file:\n{}", file_content);
+        let summary_text = call_llm(&prompt).unwrap_or_default();
+        (filename, summary_text)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: Vec<Self::Item>, exec_res_list: Vec<Self::ExecResult>) -> Option<String> {
+        // Collect all individual summaries into a HashMap.
+        let file_summaries: HashMap<String, String> = exec_res_list.into_iter().collect();
+        shared.insert("file_summaries".to_string(), json!(file_summaries));
+        None // Proceed with the default transition.
+    }
+}
+
+// --- Reduce Phase: Combine all summaries into one ---
+struct CombineSummaries;
+
+impl Node for CombineSummaries {
+    type PrepResult = HashMap<String, String>;
+    type ExecResult = String;
+
+    fn prep(&self, shared: &SharedStore) -> Self::PrepResult {
+        // Deserialize the summaries from the shared store.
+        serde_json::from_value(shared.get("file_summaries").cloned().unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn exec(&self, file_summaries: Self::PrepResult) -> Self::ExecResult {
+        // Format all summaries into a single prompt.
+        let text_list: Vec<String> = file_summaries.into_iter()
+            .map(|(fname, summ)| format!("{} summary:\n{}\n", fname, summ))
+            .collect();
+        let big_text = text_list.join("\n---\n");
+        let prompt = format!("Combine these file summaries into one final summary:\n{}", big_text);
+        call_llm(&prompt).unwrap_or_default()
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: Self::PrepResult, final_summary: Self::ExecResult) -> Option<String> {
+        shared.insert("all_files_summary".to_string(), json!(final_summary));
+        None
+    }
+}
+
+fn setup_and_run_mapreduce() {
+    let batch_node = Arc::new(SummarizeAllFiles);
+    let combine_node = Arc::new(CombineSummaries);
+
+    // Create the flow: Map (batch_node) -> Reduce (combine_node)
+    let flow = Flow::start_with(batch_node).on_default(combine_node);
+
+    let mut shared = SharedStore::from([(
+        "files".to_string(),
+        json!({
+            "file1.txt": "Alice was beginning to get very tired of sitting by her sister...",
+            "file2.txt": "Some other interesting text ...",
+        })
+    )]);
+
+    flow.run(&mut shared);
+
+    println!("Individual Summaries: {:?}", shared.get("file_summaries"));
+    println!("\nFinal Summary:\n{:?}", shared.get("all_files_summary"));
+}
+```
+
+> **Performance Tip**: The example above works sequentially. You can speed up the map phase by running it in parallel. See [(Advanced) Parallel](../core_abstraction/parallel.md) for more details.
+{: .note }

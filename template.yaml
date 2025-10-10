@@ -1,0 +1,175 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'PocketFlow Lambda Rust Template - Serverless workflow application'
+
+# REPLACE: Update description above with your project description
+
+Globals:
+  Function:
+    Timeout: 600  # 10 minutes (maximum for Lambda)
+    MemorySize: 1024  # ADJUST: Based on your workflow's memory requirements
+    Runtime: provided.al2023
+    Architectures:
+      - arm64  # or x86_64 - match your Justfile configuration
+    Environment:
+      Variables:
+        RUST_LOG: info
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment for deployment
+
+  AppConfigSecretName:
+    Type: String
+    Default: your-project-name/prod  # REPLACE: Match your project name
+    Description: Name of the app config secret in AWS Secrets Manager
+
+Resources:
+  # IAM Role for Lambda with necessary permissions
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'your-project-name-role-${Environment}'  # REPLACE: Your project name
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'secretsmanager:GetSecretValue'
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppConfigSecretName}-*"
+        # OPTIONAL: Add additional policies here for your specific needs
+        # Example: DynamoDB access, S3 access, etc.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+  # Main Lambda Function
+  MainFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'your-project-name-${Environment}'  # REPLACE: Your project name
+      CodeUri: target/lambda/your-project-name/bootstrap.zip  # REPLACE: Match crate name
+      Handler: bootstrap
+      Runtime: provided.al2023
+      Description: 'PocketFlow Rust Lambda - Automated workflow processing'  # REPLACE: Your description
+      MemorySize: 1024
+      Timeout: 600
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          RUST_LOG: info
+          ENVIRONMENT: !Ref Environment
+          APP_CONFIG_SECRET_NAME: !Ref AppConfigSecretName
+      Events:
+        # OPTIONAL: EventBridge schedule for periodic execution
+        # Uncomment and configure if you need scheduled execution
+        # DailyBatchTrigger:
+        #   Type: ScheduleV2
+        #   Properties:
+        #     Name: !Sub 'your-project-name-daily-batch-${Environment}'
+        #     Description: 'Daily batch processing trigger'
+        #     ScheduleExpression: 'rate(1 day)'
+        #     Input: !Sub |
+        #       {
+        #         "event_type": "batch",
+        #         "environment": "${Environment}"
+        #       }
+        #     State: ENABLED
+      Tags:
+        Environment: !Ref Environment
+        Application: your-project-name  # REPLACE: Your project name
+        Runtime: rust
+        Framework: pocketflow
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+  # Lambda Function URL for direct invocation
+  # OPTIONAL: Remove if you don't need direct HTTP access
+  FunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref MainFunction
+      AuthType: NONE  # SECURITY: Consider using AWS_IAM for production
+      Cors:
+        AllowCredentials: false
+        AllowMethods:
+          - "*"
+        AllowOrigins:
+          - "*"
+        AllowHeaders:
+          - Content-Type
+          - X-Amz-Date
+          - Authorization
+          - X-Api-Key
+          - X-Amz-Security-Token
+        MaxAge: 600
+
+  # CloudWatch Log Group
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/your-project-name-${Environment}'  # REPLACE: Your project name
+      RetentionInDays: 14  # ADJUST: Based on your retention requirements
+
+  # Permission for Function URL
+  FunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MainFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  # CloudWatch Logs Insights Query for error monitoring
+  MonitoringQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub 'your-project-name-${Environment}-errors'  # REPLACE: Your project name
+      LogGroupNames:
+        - !Ref LogGroup
+      QueryString: |
+        fields @timestamp, @message, @requestId
+        | filter @message like /ERROR/
+        | sort @timestamp desc
+        | limit 100
+
+Outputs:
+  FunctionArn:
+    Description: 'ARN of the Lambda function'
+    Value: !GetAtt MainFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionArn'
+
+  FunctionUrl:
+    Description: 'Lambda Function URL for direct invocation'
+    Value: !GetAtt FunctionUrl.FunctionUrl
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionUrl'
+
+  FunctionName:
+    Description: 'Name of the Lambda function'
+    Value: !Ref MainFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionName'
+
+  ExecutionRoleArn:
+    Description: 'ARN of the Lambda execution role'
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RoleArn'

@@ -1,0 +1,54 @@
+# Simple Analysis Prompt Template
+# This is a basic example showing prompt templating with variables
+
+name: simple_analysis
+description: A simple prompt for analyzing text content
+
+# The main prompt content (supports Handlebars templating)
+content: |
+  # Text Analysis Task
+
+  Please analyze the following text and provide insights:
+
+  ## Text to Analyze:
+  ```
+  {{text_content}}
+  ```
+
+  ## Analysis Instructions:
+  {{#if focus_area}}
+  Focus your analysis on: {{focus_area}}
+  {{else}}
+  Provide a general analysis covering:
+  - Main themes
+  - Tone and style
+  - Key insights
+  {{/if}}
+
+  ## Output Format:
+  Please respond in JSON format:
+  ```json
+  {
+    "summary": "Brief summary of the text",
+    "insights": ["Insight 1", "Insight 2", "..."],
+    "score": 8.5
+  }
+  ```
+
+# Optional system prompt
+system: |
+  You are an expert text analyst. Provide clear, actionable insights based on the content provided.
+
+# Required variables that must be provided
+required_vars:
+  - text_content
+
+# Optional variables with default values
+optional_vars:
+  focus_area: ""
+
+# Metadata about this prompt
+metadata:
+  version: "1.0"
+  author: "template"
+  category: "analysis"

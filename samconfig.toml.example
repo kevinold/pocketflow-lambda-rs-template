@@ -1,0 +1,36 @@
+# AWS SAM Configuration
+# Copy this to samconfig.toml and customize for your project
+
+version = 0.1
+
+[default.global.parameters]
+stack_name = "your-project-name"  # REPLACE: Your project name
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_NAMED_IAM"
+confirm_changeset = false
+resolve_s3 = true
+region = "us-east-1"  # REPLACE: Your AWS region
+image_repositories = []
+
+# Development environment configuration
+[dev]
+[dev.deploy.parameters]
+stack_name = "your-project-name-dev"  # REPLACE: Your project name
+parameter_overrides = [
+    "Environment=dev",
+    "AppConfigSecretName=your-project-name/dev"  # REPLACE: Your project name
+]
+
+# Production environment configuration
+[prod]
+[prod.deploy.parameters]
+stack_name = "your-project-name-prod"  # REPLACE: Your project name
+parameter_overrides = [
+    "Environment=prod",
+    "AppConfigSecretName=your-project-name/prod"  # REPLACE: Your project name
+]

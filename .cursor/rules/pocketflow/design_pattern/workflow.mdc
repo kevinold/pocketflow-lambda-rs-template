@@ -1,0 +1,94 @@
+---
+description: Guidelines for using PocketFlow, Design Pattern, Workflow
+globs:
+alwaysApply: false
+---
+# Workflow
+
+Many real-world tasks are too complex for one LLM call. The solution is to **Task Decomposition**: decompose them into a [chain](../core_abstraction/flow.md) of multiple Nodes.
+
+
+
+> - You don't want to make each task **too coarse**, because it may be *too complex for one LLM call*.
+> - You don't want to make each task **too granular**, because then *the LLM call doesn't have enough context* and results are *not consistent across nodes*.
+>
+> You usually need multiple *iterations* to find the *sweet spot*. If the task has too many *edge cases*, consider using [Agents](mdc:./agent.md).
+{: .best-practice }
+
+### Example: Article Writing
+
+```rust
+use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+// Assume Node, Flow traits/structs and a `call_llm` function are defined.
+// SharedStore is a type alias for HashMap<String, Value>.
+
+struct GenerateOutline;
+impl Node for GenerateOutline {
+    fn prep(&self, shared: &SharedStore) -> String {
+        shared.get("topic").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+    fn exec(&self, topic: String) -> String {
+        call_llm(&format!("Create a detailed outline for an article about {}", topic))
+    }
+    fn post(&self, shared: &mut SharedStore, _prep_res: String, exec_res: String) -> Option<String> {
+        shared.insert("outline".to_string(), json!(exec_res));
+        None // Default transition
+    }
+}
+
+struct WriteSection;
+impl Node for WriteSection {
+    fn prep(&self, shared: &SharedStore) -> String {
+        shared.get("outline").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+    fn exec(&self, outline: String) -> String {
+        call_llm(&format!("Write content based on this outline: {}", outline))
+    }
+    fn post(&self, shared: &mut SharedStore, _prep_res: String, exec_res: String) -> Option<String> {
+        shared.insert("draft".to_string(), json!(exec_res));
+        None
+    }
+}
+
+struct ReviewAndRefine;
+impl Node for ReviewAndRefine {
+    fn prep(&self, shared: &SharedStore) -> String {
+        shared.get("draft").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+    fn exec(&self, draft: String) -> String {
+        call_llm(&format!("Review and improve this draft: {}", draft))
+    }
+    fn post(&self, shared: &mut SharedStore, _prep_res: String, exec_res: String) -> Option<String> {
+        shared.insert("final_article".to_string(), json!(exec_res));
+        None
+    }
+}
+
+// In a real application, you would set up and run the flow like this:
+fn setup_and_run_workflow() {
+    // Create nodes
+    let outline = Arc::new(GenerateOutline);
+    let write = Arc::new(WriteSection);
+    let review = Arc::new(ReviewAndRefine);
+
+    // Connect nodes in a sequence.
+    // In Rust, this is typically done with a builder pattern.
+    let writing_flow = Flow::start_with(outline)
+        .on_default(write)
+        .on_default(review);
+
+    // Create shared data and run the flow
+    let mut shared = SharedStore::from([
+        ("topic".to_string(), json!("AI Safety"))
+    ]);
+    writing_flow.run(&mut shared);
+
+    // The final article is now in shared["final_article"]
+    println!("Final Article: {:?}", shared.get("final_article"));
+}
+```
+
+For *dynamic cases*, consider using [Agents](mdc:./agent.md).

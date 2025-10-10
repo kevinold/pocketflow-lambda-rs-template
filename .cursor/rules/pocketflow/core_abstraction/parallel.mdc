@@ -1,0 +1,112 @@
+---
+description: Guidelines for using PocketFlow, Core Abstraction, (Advanced) Parallel
+globs:
+alwaysApply: false
+---
+# (Advanced) Parallel
+
+**Parallel** Nodes and Flows let you run multiple **Async** Nodes and Flows **concurrently**—for example, summarizing multiple texts at once. This can improve performance by overlapping I/O and compute.
+
+> Unlike languages with a Global Interpreter Lock (GIL), Rust can truly parallelize CPU-bound tasks across multiple cores. However, for LLM applications, the main benefit comes from overlapping I/O-bound work—like LLM calls, database queries, API requests, or file I/O—which is achieved through concurrency.
+{: .warning }
+
+> - **Ensure Tasks Are Independent**: If each item depends on the output of a previous item, **do not** parallelize.
+>
+> - **Beware of Rate Limits**: Parallel calls can **quickly** trigger rate limits on LLM services. You may need a **throttling** mechanism (e.g., using a semaphore or delays).
+>
+> - **Consider Single-Node Batch APIs**: Some LLMs offer a **batch inference** API where you can send multiple prompts in a single call. This is more complex to implement but can be more efficient than launching many parallel requests and mitigates rate limits.
+{: .best-practice }
+
+## AsyncParallelBatchNode
+
+Like `AsyncBatchNode`, but the framework runs all `exec_async()` calls in **parallel** using a mechanism like `futures::future::join_all`.
+
+```rust
+use async_trait::async_trait;
+use std::collections::HashMap;
+use serde_json::{json, Value};
+
+// Assume the necessary traits (AsyncParallelBatchNode), structs (AsyncFlow),
+// and helper functions (call_llm_async) are defined.
+// SharedStore would be a type alias for HashMap<String, Value>.
+
+struct ParallelSummaries;
+
+#[async_trait]
+impl AsyncParallelBatchNode for ParallelSummaries {
+    type Item = String;
+    type ExecResult = String;
+
+    async fn prep_async(&self, shared: &SharedStore) -> Vec<Self::Item> {
+        // e.g., get a list of texts to summarize
+        shared.get("texts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
+    }
+
+    async fn exec_async(&self, text: Self::Item) -> Self::ExecResult {
+        // This function is executed concurrently for each text.
+        let prompt = format!("Summarize: {}", text);
+        call_llm_async(&prompt).await.unwrap_or_default()
+    }
+
+    async fn post_async(&self, shared: &mut SharedStore, _prep_res: Vec<Self::Item>, exec_res_list: Vec<Self::ExecResult>) -> Option<String> {
+        shared.insert("summary".to_string(), json!(exec_res_list.join("\n\n")));
+        Some("default".to_string())
+    }
+}
+
+// In a real scenario, the flow runner would handle the parallel execution:
+// let node = ParallelSummaries;
+// let flow = AsyncFlow::new(Box::new(node));
+// flow.run_async(&mut shared).await;
+```
+
+## AsyncParallelBatchFlow
+
+The parallel version of `BatchFlow`. The framework runs each iteration of the sub-flow **concurrently** with different parameters.
+
+```rust
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::Arc;
+use serde_json::{Value};
+
+// Assume traits and structs like AsyncParallelBatchFlow, AsyncFlow,
+// Params, SharedStore, and a sub-flow definition `LoadAndSummarizeFile` exist.
+
+struct SummarizeMultipleFiles {
+    sub_flow: Arc<AsyncFlow>,
+}
+
+#[async_trait]
+impl AsyncParallelBatchFlow for SummarizeMultipleFiles {
+    async fn prep_async(&self, shared: &SharedStore) -> Vec<Params> {
+        let filenames: Vec<String> = shared.get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+
+        filenames.into_iter()
+            .map(|f| HashMap::from([("filename".to_string(), f)]))
+            .collect()
+    }
+}
+
+// In a real scenario, the main execution logic would look like this:
+// let sub_flow = Arc::new(AsyncFlow::new(Box::new(LoadAndSummarizeFile)));
+// let parallel_flow = SummarizeMultipleFiles { sub_flow };
+//
+// The runner for `parallel_flow` would take the Vec<Params> from prep_async,
+// spawn a new `sub_flow.run_async` task for each set of params,
+// and await them all concurrently.
+//
+// parallel_flow.run_async(&mut shared).await;
+```

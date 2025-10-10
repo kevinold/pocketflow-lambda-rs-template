@@ -1,0 +1,75 @@
+---
+description: Guidelines for using PocketFlow, Utility Function, Text Chunking
+globs:
+alwaysApply: false
+---
+# Text Chunking
+
+We recommend some implementations of commonly used text chunking approaches.
+
+
+> Text Chunking is more a micro optimization, compared to the Flow Design.
+>
+> It's recommended to start with the Naive Chunking and optimize later.
+{: .best-practice }
+
+---
+
+## Example Rust Code Samples
+
+### 1. Naive (Fixed-Size) Chunking
+Splits text by a fixed number of characters, ignoring sentence or semantic boundaries.
+
+```rust
+fn fixed_size_chunk(text: &str, chunk_size: usize) -> Vec<String> {
+    text.chars()
+        .collect::<Vec<char>>()
+        .chunks(chunk_size)
+        .map(|c| c.iter().collect())
+        .collect()
+}
+
+// Example usage:
+// let text = "This is a long text that needs to be chunked into smaller pieces.";
+// let chunks = fixed_size_chunk(text, 20);
+// chunks.iter().for_each(|c| println!("{}", c));
+```
+
+However, sentences are often cut awkwardly, losing coherence.
+
+### 2. Sentence-Based Chunking
+This approach uses a sentence tokenizer to split the text first, then groups sentences into chunks. This requires an external crate like `rust-punkt`.
+
+Add to `Cargo.toml`:
+`punkt = "0.1.0"`
+
+```rust
+use punkt::{SentenceTokenizer, TrainingData};
+
+fn sentence_based_chunk(text: &str, max_sentences: usize) -> Vec<String> {
+    // Note: In a real application, you would load pre-trained data.
+    // For this example, we'll use English training data included with the crate.
+    let training_data = TrainingData::english();
+    let tokenizer = SentenceTokenizer::new(text, &training_data);
+
+    let sentences: Vec<&str> = tokenizer.collect();
+    sentences
+        .chunks(max_sentences)
+        .map(|chunk| chunk.join(" "))
+        .collect()
+}
+
+// Example usage:
+// let text = "This is the first sentence. This is the second. And a third one follows. Here is the fourth.";
+// let chunks = sentence_based_chunk(text, 2);
+// println!("{:?}", chunks);
+// Output: ["This is the first sentence. This is the second.", "And a third one follows. Here is the fourth."]
+```
+
+However, might not handle very long sentences or paragraphs well.
+
+### 3. Other Chunking
+
+- **Paragraph-Based**: Split text by paragraphs (e.g., newlines `\n\n`). Large paragraphs can create big chunks.
+- **Semantic**: Use embeddings or topic modeling to chunk by semantic boundaries.
+- **Agentic**: Use an LLM to decide chunk boundaries based on context or meaning.

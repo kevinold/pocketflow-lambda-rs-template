@@ -1,0 +1,77 @@
+# Data Extraction Prompt Template
+# Example showing how to extract structured data from unstructured text
+
+name: data_extraction
+description: Extracts structured data from unstructured text content
+
+content: |
+  # Data Extraction Task
+
+  Extract {{data_type}} from the following text and return it in structured JSON format.
+
+  ## Source Text:
+  ```
+  {{source_text}}
+  ```
+
+  ## Extraction Instructions:
+
+  {{#if fields}}
+  Extract the following fields:
+  {{#each fields}}
+  - **{{this}}**: {{lookup ../field_descriptions this}}
+  {{/each}}
+  {{else}}
+  Extract all relevant {{data_type}} information you can identify.
+  {{/if}}
+
+  {{#if extraction_rules}}
+  ### Extraction Rules:
+  {{extraction_rules}}
+  {{/if}}
+
+  ## Output Format:
+
+  Return the extracted data as a JSON object:
+
+  ```json
+  {
+    {{#if example_output}}
+    {{example_output}}
+    {{else}}
+    "extracted_data": {
+      "field_1": "value_1",
+      "field_2": "value_2"
+    },
+    "confidence": 0.95,
+    "notes": "Any relevant notes about the extraction"
+    {{/if}}
+  }
+  ```
+
+  {{#if validation_required}}
+  ### Validation:
+  - Ensure all required fields are present
+  - Validate data formats (dates, numbers, etc.)
+  - Flag any uncertain extractions in the notes field
+  {{/if}}
+
+system: |
+  You are an expert at extracting structured data from unstructured text.
+  You are accurate, thorough, and you clearly indicate when you're uncertain about extracted information.
+
+required_vars:
+  - source_text
+  - data_type
+
+optional_vars:
+  fields: ""
+  field_descriptions: "{}"
+  extraction_rules: ""
+  example_output: ""
+  validation_required: "true"
+
+metadata:
+  version: "1.0"
+  author: "template"
+  category: "extraction"

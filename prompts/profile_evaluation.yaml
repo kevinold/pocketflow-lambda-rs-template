@@ -1,0 +1,121 @@
+# Profile Evaluation Prompt Template
+# Based on the approval workflow pattern from format_profile.rs
+# This demonstrates a complex, structured prompt with multiple sections
+
+name: profile_evaluation
+description: Evaluates a candidate profile against benchmark standards
+
+content: |
+  # USER PROFILE EVALUATION TASK
+
+  You are an expert reviewer evaluating professional profiles for approval.
+  Your task is to assess whether a candidate profile meets the quality standards demonstrated by approved benchmark profiles.
+
+  ## EVALUATION CRITERIA
+
+  Assess the candidate profile based on these key factors:
+
+  1. **Professional Experience Quality** ({{experience_weight}}%)
+     - Depth and variety of industry experience
+     - Career progression and growth
+     - Quality of positions held
+
+  2. **Profile Completeness** ({{completeness_weight}}%)
+     - Complete contact information
+     - Detailed work descriptions
+     - Professional presentation quality
+
+  3. **Industry Relevance** ({{relevance_weight}}%)
+     - Industry focus and specialization
+     - Skills alignment with industry needs
+     - Current industry involvement
+
+  4. **Professional Standards** ({{standards_weight}}%)
+     - Consistency with approved profile quality
+     - Professional communication
+     - Overall profile credibility
+
+  {{#if benchmark_profiles}}
+  ## APPROVED BENCHMARK PROFILES
+
+  The following profiles represent the quality standard for approval:
+
+  {{#each benchmark_profiles}}
+  ### BENCHMARK PROFILE #{{@index}}
+  ```
+  {{this}}
+  ```
+
+  {{/each}}
+  {{/if}}
+
+  ## CANDIDATE PROFILE TO EVALUATE
+
+  Please evaluate the following candidate profile:
+
+  ```
+  {{candidate_profile}}
+  ```
+
+  ## SCORING INSTRUCTIONS
+
+  Provide your evaluation as a JSON response with the following format:
+
+  ```json
+  {
+    "approval_score": 8.5,
+    "approval_summary": "Detailed explanation of the score..."
+  }
+  ```
+
+  ### Scoring Scale (1-10):
+  - **9-10**: Exceptional profile, exceeds benchmark standards
+  - **8-8.9**: Strong profile, meets or slightly exceeds standards
+  - **7-7.9**: Good profile, meets minimum standards with minor gaps
+  - **6-6.9**: Below standard, significant improvements needed
+  - **1-5.9**: Poor profile, major deficiencies
+
+  ### Approval Threshold:
+  - **Scores {{threshold}} and above**: APPROVE
+  - **Scores below {{threshold}}**: REJECT
+
+  **IMPORTANT**: Avoid scoring exactly at the threshold. Score either clearly above (for approval) or clearly below (for rejection) to ensure decisive evaluation.
+
+  ### Summary Requirements:
+  The approval_summary must include:
+  1. Specific strengths identified in the profile
+  2. Any weaknesses or areas for improvement
+  3. Comparison to benchmark profile standards
+  4. Clear justification for the numerical score
+  5. Final approval/rejection recommendation
+
+  {{#if additional_instructions}}
+  ## ADDITIONAL INSTRUCTIONS:
+  {{additional_instructions}}
+  {{/if}}
+
+  Please provide your evaluation now, focusing on objective assessment against the benchmark standards.
+  **Remember**: Score decisively - either clearly above or clearly below the threshold to avoid ambiguous edge cases.
+
+system: |
+  You are an expert professional profile reviewer with years of experience in evaluating candidate qualifications.
+  You provide objective, fair assessments based on clear criteria.
+  Your evaluations are thorough, constructive, and actionable.
+
+required_vars:
+  - candidate_profile
+  - threshold
+
+optional_vars:
+  experience_weight: "25"
+  completeness_weight: "25"
+  relevance_weight: "30"
+  standards_weight: "20"
+  benchmark_profiles: ""
+  additional_instructions: ""
+
+metadata:
+  version: "1.0"
+  author: "template"
+  category: "evaluation"
+  use_case: "profile_approval"

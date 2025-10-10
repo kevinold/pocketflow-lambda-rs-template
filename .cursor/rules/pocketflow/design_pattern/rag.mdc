@@ -1,0 +1,221 @@
+---
+description: Guidelines for using PocketFlow, Design Pattern, RAG
+globs:
+alwaysApply: false
+---
+# RAG (Retrieval Augmented Generation)
+
+For certain LLM tasks like answering questions, providing relevant context is essential. One common architecture is a **two-stage** RAG pipeline:
+
+
+
+1. **Offline stage**: Preprocess and index documents ("building the index").
+2. **Online stage**: Given a question, generate answers by retrieving the most relevant context.
+
+---
+## Stage 1: Offline Indexing
+
+We create three Nodes:
+1. `ChunkDocs` – [chunks](../utility_function/chunking.md) raw text.
+2. `EmbedDocs` – [embeds](../utility_function/embedding.md) each chunk.
+3. `StoreIndex` – stores embeddings into a [vector database](../utility_function/vector.md).
+
+```rust
+use std::fs;
+use std::path::PathBuf;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+// Assume BatchNode, Node, Flow traits/structs are defined.
+// Assume utility functions: get_embedding, create_index.
+// SharedStore is a type alias for HashMap<String, Value>.
+// FaissIndex is a placeholder for a vector index object.
+
+// --- 1. Chunking Node ---
+struct ChunkDocs;
+impl BatchNode for ChunkDocs {
+    type Item = PathBuf;
+    type ExecResult = Vec<String>;
+
+    fn prep(&self, shared: &SharedStore) -> Vec<Self::Item> {
+        // A list of file paths in shared["files"]. We process each file.
+        shared.get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.as_str().map(PathBuf::from))
+            .collect()
+    }
+
+    fn exec(&self, filepath: Self::Item) -> Self::ExecResult {
+        let text = fs::read_to_string(filepath).unwrap_or_default();
+        // Naive chunking by 100 chars each.
+        text.chars()
+            .collect::<Vec<char>>()
+            .chunks(100)
+            .map(|c| c.iter().collect())
+            .collect()
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: Vec<Self::Item>, exec_res_list: Vec<Self::ExecResult>) {
+        // exec_res_list is a list of chunk-lists, one per file.
+        // Flatten them all into a single list of chunks.
+        let all_chunks: Vec<String> = exec_res_list.into_iter().flatten().collect();
+        shared.insert("all_chunks".to_string(), json!(all_chunks));
+    }
+}
+
+// --- 2. Embedding Node ---
+struct EmbedDocs;
+impl BatchNode for EmbedDocs {
+    type Item = String;
+    type ExecResult = Vec<f32>; // Assuming embedding is a vector of floats.
+
+    fn prep(&self, shared: &SharedStore) -> Vec<Self::Item> {
+        serde_json::from_value(shared.get("all_chunks").cloned().unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn exec(&self, chunk: Self::Item) -> Self::ExecResult {
+        get_embedding(&chunk)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: Vec<Self::Item>, exec_res_list: Vec<Self::ExecResult>) {
+        println!("Total embeddings: {}", exec_res_list.len());
+        shared.insert("all_embeds".to_string(), json!(exec_res_list));
+    }
+}
+
+// --- 3. Index Storing Node ---
+struct StoreIndex;
+impl Node for StoreIndex {
+    fn prep(&self, shared: &SharedStore) -> Vec<Vec<f32>> {
+        serde_json::from_value(shared.get("all_embeds").cloned().unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn exec(&self, all_embeds: Vec<Vec<f32>>) -> FaissIndex {
+        // Create a vector index (faiss or other DB in real usage).
+        create_index(&all_embeds)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: Vec<Vec<f32>>, index: FaissIndex) {
+        // In a real app, you'd serialize the index or store a connector.
+        // For simplicity, we assume the index object can be moved (which is often not the case).
+        // A better approach is to store it in a dedicated resource manager.
+        // shared.insert("index".to_string(), json!(index_path));
+    }
+}
+
+// --- Offline Flow Setup ---
+// let chunk_node = Arc::new(ChunkDocs);
+// let embed_node = Arc::new(EmbedDocs);
+// let store_node = Arc::new(StoreIndex);
+//
+// let offline_flow = Flow::start_with(chunk_node)
+//     .on_default(embed_node)
+//     .on_default(store_node);
+```
+
+Usage example:
+
+```rust
+// let mut shared = SharedStore::from([
+//     ("files".to_string(), json!(["doc1.txt", "doc2.txt"])),
+// ]);
+// offline_flow.run(&mut shared);
+```
+
+---
+## Stage 2: Online Query & Answer
+
+We have 3 nodes:
+1. `EmbedQuery` – embeds the user’s question.
+2. `RetrieveDocs` – retrieves top chunk from the index.
+3. `GenerateAnswer` – calls the LLM with the question + chunk to produce the final answer.
+
+```rust
+// Assumed utility functions: get_embedding, search_index, call_llm.
+// Assumed types: FaissIndex, SharedStore, Node, Flow.
+
+// --- 1. Query Embedding Node ---
+struct EmbedQuery;
+impl Node for EmbedQuery {
+    fn prep(&self, shared: &SharedStore) -> String {
+        shared.get("question").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn exec(&self, question: String) -> Vec<f32> {
+        get_embedding(&question)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: String, q_emb: Vec<f32>) {
+        shared.insert("q_emb".to_string(), json!(q_emb));
+    }
+}
+
+// --- 2. Document Retrieval Node ---
+struct RetrieveDocs;
+impl Node for RetrieveDocs {
+    fn prep(&self, shared: &SharedStore) -> (Vec<f32>, FaissIndex, Vec<String>) {
+        // In a real app, the index would be loaded from a file or service.
+        let q_emb = serde_json::from_value(shared.get("q_emb").cloned().unwrap_or_default()).unwrap_or_default();
+        let index = load_index_from_path(shared.get("index_path")); // Placeholder
+        let chunks = serde_json::from_value(shared.get("all_chunks").cloned().unwrap_or_default()).unwrap_or_default();
+        (q_emb, index, chunks)
+    }
+
+    fn exec(&self, inputs: (Vec<f32>, FaissIndex, Vec<String>)) -> String {
+        let (q_emb, index, chunks) = inputs;
+        // Search for top 1 result. I is the index, D is the distance.
+        let (distances, indices) = search_index(&index, &q_emb, 1);
+        let best_id = indices[0][0];
+        chunks.get(best_id as usize).cloned().unwrap_or_default()
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: _, relevant_chunk: String) {
+        println!("Retrieved chunk: {}...", &relevant_chunk[..60.min(relevant_chunk.len())]);
+        shared.insert("retrieved_chunk".to_string(), json!(relevant_chunk));
+    }
+}
+
+// --- 3. Answer Generation Node ---
+struct GenerateAnswer;
+impl Node for GenerateAnswer {
+    fn prep(&self, shared: &SharedStore) -> (String, String) {
+        let question = shared.get("question").and_then(Value::as_str).unwrap_or("").to_string();
+        let chunk = shared.get("retrieved_chunk").and_then(Value::as_str).unwrap_or("").to_string();
+        (question, chunk)
+    }
+
+    fn exec(&self, inputs: (String, String)) -> String {
+        let (question, chunk) = inputs;
+        let prompt = format!("Question: {}\nContext: {}\nAnswer:", question, chunk);
+        call_llm(&prompt).unwrap_or_default()
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: _, answer: String) {
+        println!("Answer: {}", answer);
+        shared.insert("answer".to_string(), json!(answer));
+    }
+}
+
+// --- Online Flow Setup ---
+// let embed_qnode = Arc::new(EmbedQuery);
+// let retrieve_node = Arc::new(RetrieveDocs);
+// let generate_node = Arc::new(GenerateAnswer);
+//
+// let online_flow = Flow::start_with(embed_qnode)
+//     .on_default(retrieve_node)
+//     .on_default(generate_node);
+```
+
+Usage example:
+
+```rust
+// Suppose we already ran OfflineFlow and have the index and chunks stored.
+// let mut shared = load_shared_from_disk(); // Contains all_chunks, index_path, etc.
+// shared.insert("question".to_string(), json!("Why do people like cats?"));
+//
+// online_flow.run(&mut shared);
+// // final answer in shared["answer"]
+```

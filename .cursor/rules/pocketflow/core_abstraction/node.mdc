@@ -1,0 +1,138 @@
+---
+description: Guidelines for using PocketFlow, Core Abstraction, Node
+globs:
+alwaysApply: false
+---
+# Node
+
+A **Node** is the smallest building block. Each Node has 3 steps `prep->exec->post`:
+
+
+
+1. `prep(shared)`
+   - **Read and preprocess data** from `shared` store.
+   - Examples: *query DB, read files, or serialize data into a string*.
+   - Return `prep_res`, which is used by `exec()` and `post()`.
+
+2. `exec(prep_res)`
+   - **Execute compute logic**, with optional retries and error handling (below).
+   - Examples: *(mostly) LLM calls, remote APIs, tool use*.
+   - ⚠️ This shall be only for compute and **NOT** access `shared`.
+   - ⚠️ If retries enabled, ensure idempotent implementation.
+   - Return `exec_res`, which is passed to `post()`.
+
+3. `post(shared, prep_res, exec_res)`
+   - **Postprocess and write data** back to `shared`.
+   - Examples: *update DB, change states, log results*.
+   - **Decide the next action** by returning a *string* (`action = "default"` if *None*).
+
+> **Why 3 steps?** To enforce the principle of *separation of concerns*. The data storage and data processing are operated separately.
+>
+> All steps are *optional*. E.g., you can only implement `prep` and `post` if you just need to process data.
+{: .note }
+
+### Fault Tolerance & Retries
+
+You can **retry** `exec()` if it returns an error by configuring the Node runner or the Node itself:
+
+- `max_retries` (integer): Max times to run `exec()`. The default is `1` (**no** retry).
+- `wait` (duration): The time to wait before the next retry. By default, there is no waiting. `wait` is helpful when you encounter rate-limits or quota errors from your LLM provider and need to back off.
+
+```rust
+// In Rust, this would likely be configured when creating a Node or a Flow.
+let summarize_node = SummarizeFile::new(3, Duration::from_secs(10));
+```
+
+When an error occurs in `exec()`, the Node's runner automatically retries until:
+
+- It either succeeds, or
+- The Node has retried `max_retries - 1` times already and fails on the last attempt.
+
+You can get the current retry count (0-based) from a parameter passed to `exec`, e.g., `self.cur_retry`.
+
+```rust
+struct RetryNode;
+impl Node for RetryNode {
+    // ...
+    fn exec(&self, prep_res: (), cur_retry: u32) -> Result<(), Box<dyn std::error::Error>> {
+        println!("Retry {} times", cur_retry);
+        Err("Failed".into())
+    }
+    // ...
+}
+```
+
+### Graceful Fallback
+
+To **gracefully handle** the error (after all retries) rather than panicking or propagating the error up, override `exec_fallback`:
+
+```rust
+fn exec_fallback(&self, prep_res: Self::PrepResult, err: Box<dyn std::error::Error>) -> Self::ExecResult {
+    // Default implementation might panic or return a default value.
+    // To re-raise, you'd handle it in the runner logic.
+    // Here, we return a fallback result.
+}
+```
+
+The value returned from `exec_fallback` becomes the `exec_res` passed to `post()`.
+
+### Example: Summarize file
+
+```rust
+use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::error::Error;
+use std::time::Duration;
+
+// Assume a Node trait, a runner, and call_llm are defined elsewhere.
+type SharedStore = HashMap<String, Value>;
+
+struct SummarizeFile {
+    // Configuration for retries would be stored here or on the runner.
+    max_retries: u32,
+}
+
+impl Node for SummarizeFile {
+    type PrepResult = String;
+    type ExecResult = String;
+
+    fn prep(&self, shared: &SharedStore) -> Self::PrepResult {
+        shared.get("data").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn exec(&self, prep_res: Self::PrepResult, cur_retry: u32) -> Result<Self::ExecResult, Box<dyn Error>> {
+        if prep_res.is_empty() {
+            return Ok("Empty file content".to_string());
+        }
+
+        // Simulate failure to demonstrate retries.
+        if cur_retry < self.max_retries - 1 {
+            println!("Simulating failure on attempt {}...", cur_retry + 1);
+            return Err("LLM API call failed".into());
+        }
+
+        let prompt = format!("Summarize this text in 10 words: {}", prep_res);
+        // call_llm should return a Result in a real application.
+        Ok(call_llm(&prompt).unwrap_or_else(|_| "LLM call failed on final attempt.".to_string()))
+    }
+
+    fn exec_fallback(&self, _prep_res: Self::PrepResult, err: Box<dyn Error>) -> Self::ExecResult {
+        // Provide a simple fallback instead of crashing.
+        eprintln!("Fallback triggered due to: {}", err);
+        "There was an error processing your request.".to_string()
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: Self::PrepResult, exec_res: Self::ExecResult) -> Option<String> {
+        shared.insert("summary".to_string(), json!(exec_res));
+        None // Return None for "default" action.
+    }
+}
+
+// In a main function or test:
+// let summarize_node = SummarizeFile { max_retries: 3 };
+// A runner would handle the prep -> exec (with retries) -> fallback -> post logic.
+// let action_result = node_runner.run(&summarize_node, &mut shared);
+//
+// println!("Action returned: {:?}", action_result); // "default"
+// println!("Summary stored: {:?}", shared.get("summary"));
+```

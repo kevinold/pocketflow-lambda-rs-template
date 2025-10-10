@@ -1,0 +1,71 @@
+---
+description: Guidelines for using PocketFlow, Core Abstraction, (Advanced) Async
+globs:
+alwaysApply: false
+---
+# (Advanced) Async
+
+**Async** Nodes implement `prep_async()`, `exec_async()`, `exec_fallback_async()`, and/or `post_async()`. This is useful for:
+
+1.  **prep_async()**: For *fetching/reading data (files, APIs, DB)* in an I/O-friendly way.
+2.  **exec_async()**: Typically used for async LLM calls.
+3.  **post_async()**: For *awaiting user feedback*, *coordinating across multi-agents* or any additional async steps after `exec_async()`.
+
+**Note**: `AsyncNode` must be wrapped in `AsyncFlow`. `AsyncFlow` can also include regular (sync) nodes.
+
+### Example
+
+```rust
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// Assume the existence of PocketFlow types like `AsyncNode`, `AsyncFlow`, `Finalize`,
+// and async helper functions like `read_file_async`, `call_llm_async`, etc.
+// `Shared` can be a type alias for `HashMap<String, String>`.
+
+struct SummarizeThenVerify;
+
+#[async_trait]
+impl AsyncNode for SummarizeThenVerify {
+    async fn prep_async(&self, shared: &Shared) -> String {
+        // Example: read a file asynchronously
+        read_file_async(&shared["doc_path"]).await
+    }
+
+    async fn exec_async(&self, prep_res: String) -> String {
+        // Example: async LLM call
+        call_llm_async(&format!("Summarize: {}", prep_res)).await
+    }
+
+    async fn post_async(&self, shared: &mut Shared, _prep_res: String, exec_res: String) -> String {
+        // Example: wait for user feedback
+        let decision = gather_user_feedback(&exec_res).await;
+        if decision == "approve" {
+            shared.insert("summary".to_string(), exec_res);
+            "approve".to_string()
+        } else {
+            "deny".to_string()
+        }
+    }
+}
+
+// In Rust, flow definition and execution might look like this.
+#[tokio::main]
+async fn main() {
+    let summarize_node = Arc::new(SummarizeThenVerify);
+    let final_node = Arc::new(Finalize);
+
+    // Define transitions using a builder pattern, as `>>` isn't idiomatic here.
+    let flow = AsyncFlow::start_with(summarize_node.clone())
+        .on("approve", final_node)
+        .on("deny", summarize_node);  // retry
+
+    let mut shared: Shared = HashMap::from([
+        ("doc_path".to_string(), "document.txt".to_string()),
+    ]);
+
+    flow.run_async(&mut shared).await;
+    println!("Final Summary: {:?}", shared.get("summary"));
+}
+```

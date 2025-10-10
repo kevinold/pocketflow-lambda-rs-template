@@ -1,0 +1,240 @@
+---
+description: Guidelines for using PocketFlow, Core Abstraction, Batch
+globs:
+alwaysApply: false
+---
+# Batch
+
+**Batch** makes it easier to handle large inputs in one Node or **rerun** a Flow multiple times. Example use cases:
+- **Chunk-based** processing (e.g., splitting large texts).
+- **Iterative** processing over lists of input items (e.g., user queries, files, URLs).
+
+## 1. BatchNode
+
+A **BatchNode** extends `Node` but changes `prep()` and `exec()`:
+
+- **`prep(shared)`**: returns an **iterable** (e.g., `Vec<T>`).
+- **`exec(item)`**: called **once** per item in that iterable.
+- **`post(shared, prep_res, exec_res_list)`**: after all items are processed, receives a **`Vec`** of results (`exec_res_list`) and returns an **Action**.
+
+
+### Example: Summarize a Large File
+
+```rust
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// Assume the existence of a `BatchNode` trait, `Flow` struct, a `call_llm` function,
+// and `Shared` as a type alias for `HashMap<String, String>`.
+
+struct MapSummaries;
+
+impl BatchNode for MapSummaries {
+    type Item = String;
+    type ExecResult = String;
+
+    fn prep(&self, shared: &Shared) -> Vec<Self::Item> {
+        // Suppose we have a big file; chunk it
+        let content = shared.get("data").cloned().unwrap_or_default();
+        let chunk_size = 10000;
+        content.chars()
+            .collect::<Vec<char>>()
+            .chunks(chunk_size)
+            .map(|c| c.iter().collect())
+            .collect()
+    }
+
+    fn exec(&self, chunk: Self::Item) -> Self::ExecResult {
+        let prompt = format!("Summarize this chunk in 10 words: {}", chunk);
+        call_llm(&prompt)
+    }
+
+    fn post(&self, shared: &mut Shared, _prep_res: Vec<Self::Item>, exec_res_list: Vec<Self::ExecResult>) -> String {
+        let combined = exec_res_list.join("\n");
+        shared.insert("summary".to_string(), combined);
+        "default".to_string()
+    }
+}
+
+fn run_flow() {
+    let map_summaries = Arc::new(MapSummaries);
+    let flow = Flow::new(map_summaries);
+    let mut shared = HashMap::new(); // Populate with data
+    flow.run(&mut shared);
+}
+```
+
+---
+
+## 2. BatchFlow
+
+A **BatchFlow** runs a **Flow** multiple times, each time with different `params`. Think of it as a loop that replays the Flow for each parameter set.
+
+### Key Differences from BatchNode
+
+**Important**: Unlike BatchNode, which processes items and modifies the shared store:
+
+1. BatchFlow returns **parameters to pass to the child Flow**, not data to process
+2. These parameters are accessed in child nodes via `self.params`, not from the shared store
+3. Each child Flow runs independently with a different set of parameters
+4. Child nodes can be regular Nodes, not BatchNodes (the batching happens at the Flow level)
+
+### Example: Summarize Many Files
+
+```rust
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+// Define common types for clarity.
+type Shared = HashMap<String, serde_json::Value>;
+type Params = HashMap<String, String>;
+
+// Assume Node, BatchFlow, and Flow constructs exist.
+
+struct SummarizeAllFiles {
+    child_flow: Arc<Flow>,
+}
+
+impl BatchFlow for SummarizeAllFiles {
+    fn prep(&self, shared: &Shared) -> Vec<Params> {
+        // IMPORTANT: Return a list of param HashMaps (not data for processing)
+        let filenames: Vec<String> = shared["data"].as_object().unwrap().keys().cloned().collect();
+        filenames.into_iter()
+            .map(|f| HashMap::from([("filename".to_string(), f)]))
+            .collect()
+    }
+}
+
+// Child node that accesses filename from params, not shared store
+struct LoadFile;
+impl Node for LoadFile {
+    fn prep(&self, params: &Params) -> String {
+        // Access filename from params (not from shared)
+        params["filename"].clone() // Important! Use params, not shared
+    }
+    fn exec(&self, filename: String) -> String {
+        fs::read_to_string(&filename).unwrap_or_default()
+    }
+    fn post(&self, shared: &mut Shared, _prep_res: String, exec_res: String) -> String {
+        shared.insert("current_file_content".to_string(), exec_res.into());
+        "default".to_string()
+    }
+}
+
+// Summarize node that works on the currently loaded file
+struct Summarize;
+impl Node for Summarize {
+    fn prep(&self, shared: &Shared) -> String {
+        shared["current_file_content"].as_str().unwrap().to_string()
+    }
+    fn exec(&self, content: String) -> String {
+        let prompt = format!("Summarize this file in 50 words: {}", content);
+        call_llm(&prompt)
+    }
+    fn post(&self, shared: &mut Shared, _prep_res: String, exec_res: String, params: &Params) -> String {
+        // Store summary in shared, indexed by current filename
+        let filename = &params["filename"]; // Again, using params
+        let summaries = shared.entry("summaries".to_string()).or_insert(serde_json::json!({}));
+        summaries[filename] = exec_res.into();
+        "default".to_string()
+    }
+}
+
+fn setup_and_run() {
+    // Create a per-file flow
+    let load_file = Arc::new(LoadFile);
+    let summarize = Arc::new(Summarize);
+    let summarize_file = Arc::new(Flow::new(load_file).on("default", summarize));
+
+    // Wrap in a BatchFlow to process all files
+    let summarize_all_files = SummarizeAllFiles { child_flow: summarize_file };
+    let mut shared = HashMap::new(); // Populate with file data
+    summarize_all_files.run(&mut shared);
+}
+```
+
+### Under the Hood
+1. `prep(shared)` in the BatchFlow returns a `Vec<Params>`—e.g., `vec![{"filename": "file1.txt"}, {"filename": "file2.txt"}, ...]`.
+2. The **BatchFlow** loops through each `Params` map. For each one:
+   - It merges the map with the BatchFlow's own `params` (if any).
+   - It calls `flow.run(shared)` using the merged parameters.
+   - **IMPORTANT**: These parameters are passed to the child Flow's nodes via `self.params`, NOT via the shared store.
+3. This means the sub-Flow is run **repeatedly**, once for every param map, with each node in the flow accessing the parameters via `self.params`.
+
+---
+
+## 3. Nested or Multi-Level Batches
+
+You can nest a **BatchFlow** in another **BatchFlow**. For instance:
+- **Outer** batch: returns a list of directory param maps (e.g., `{"directory": "/pathA"}`, `{"directory": "/pathB"}`, ...).
+- **Inner** batch: returning a list of per-file param maps.
+
+At each level, **BatchFlow** merges its own param map with the parent’s. By the time you reach the **innermost** node, the final `params` is the merged result of **all** parents in the chain. This way, a nested structure can keep track of the entire context (e.g., directory + file name) at once.
+
+```rust
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::Arc};
+
+// Assume types and traits are defined as in previous examples.
+type Params = HashMap<String, String>;
+type Shared = HashMap<String, serde_json::Value>;
+
+
+struct FileBatchFlow { child_flow: Arc<dyn Nodeable> };
+impl BatchFlow for FileBatchFlow {
+    fn prep(&self, params: &Params) -> Vec<Params> {
+        // Access directory from params (set by parent)
+        let directory = &params["directory"];
+        // e.g., files = ["file1.txt", "file2.txt", ...]
+        let files = fs::read_dir(directory).unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().map_or(false, |s| s == "txt"))
+            .map(|e| e.file_name().to_string_lossy().to_string());
+
+        files.map(|f| HashMap::from([("filename".to_string(), f)])).collect()
+    }
+}
+
+struct DirectoryBatchFlow { child_flow: Arc<dyn Nodeable> };
+impl BatchFlow for DirectoryBatchFlow {
+    fn prep(&self, _params: &Params) -> Vec<Params> {
+        let directories = vec!["/path/to/dirA", "/path/to/dirB"];
+        directories.into_iter()
+            .map(|d| HashMap::from([("directory".to_string(), d.to_string())]))
+            .collect()
+    }
+}
+
+// The actual processing node
+struct ProcessFile;
+impl Node for ProcessFile {
+    fn prep(&self, params: &Params) -> PathBuf {
+        // Access both directory and filename from params
+        let directory = &params["directory"];  // From outer batch
+        let filename = &params["filename"];    // From inner batch
+        Path::new(directory).join(filename)
+    }
+    fn exec(&self, full_path: PathBuf) -> String {
+        // Process the file...
+        format!("Processed {}", full_path.display())
+    }
+    fn post(&self, shared: &mut Shared, prep_res: PathBuf, exec_res: String) -> String {
+        // Store results, perhaps indexed by path
+        let results = shared.entry("results".to_string()).or_insert(serde_json::json!({}));
+        results[prep_res.to_string_lossy().to_string()] = exec_res.into();
+        "default".to_string()
+    }
+}
+
+fn setup_nested_flow() {
+    // Set up the nested batch structure
+    let process_node = Arc::new(ProcessFile);
+    let inner_flow = Arc::new(FileBatchFlow { child_flow: process_node });
+    let outer_flow = DirectoryBatchFlow { child_flow: inner_flow };
+
+    // Run it
+    let mut shared = HashMap::new();
+    outer_flow.run(&mut shared);
+}
+```

@@ -1,0 +1,178 @@
+---
+description: Guidelines for using PocketFlow, Core Abstraction, Communication
+globs:
+alwaysApply: false
+---
+# Communication
+
+Nodes and Flows **communicate** in 2 ways:
+
+1. **Shared Store (for almost all the cases)**
+
+   - A global data structure (often an in-memory `HashMap`) that all nodes can read ( `prep()`) and write (`post()`).
+   - Great for data results, large content, or anything multiple nodes need.
+   - You shall design the data structure and populate it ahead.
+
+   - > **Separation of Concerns:** Use `Shared Store` for almost all cases to separate *Data Schema* from *Compute Logic*!  This approach is both flexible and easy to manage, resulting in more maintainable code. `Params` is more a syntax sugar for [Batch](mdc:./batch.md).
+     {: .best-practice }
+
+2. **Params (only for [Batch](mdc:./batch.md))**
+   - Each node has a local, ephemeral `params` map passed in by the **parent Flow**, used as an identifier for tasks. Parameter keys and values shall be **immutable**.
+   - Good for identifiers like filenames or numeric IDs, in Batch mode.
+
+If you know memory management, think of the **Shared Store** like a **heap** (shared by all function calls), and **Params** like a **stack** (assigned by the caller).
+
+---
+
+## 1. Shared Store
+
+### Overview
+
+A shared store is typically a type alias for a `HashMap`. Using a flexible value type like `serde_json::Value` allows for nested structures, similar to a Python dictionary.
+```rust
+use std::collections::HashMap;
+use serde_json::{json, Value};
+
+// A shared store can be a type alias for a HashMap.
+type SharedStore = HashMap<String, Value>;
+
+let mut shared: SharedStore = HashMap::from([
+    ("data".to_string(), json!({})),
+    ("summary".to_string(), json!({})),
+    ("config".to_string(), json!({ "retries": 3 })),
+]);
+```
+
+It can also contain local file handlers, DB connections, or a combination for persistence. We recommend deciding the data structure or DB schema first based on your app requirements.
+
+### Example
+
+```rust
+use std::collections::HashMap;
+use std::sync::Arc;
+use serde_json::{json, Value};
+
+// Assume a `Node` trait, `Flow` struct, and a `call_llm` function are defined.
+type SharedStore = HashMap<String, Value>;
+
+struct LoadData;
+impl Node for LoadData {
+    // This node only writes to the shared store, so `prep` and `exec` can be omitted.
+    fn post(&self, shared: &mut SharedStore, _prep_res: (), _exec_res: ()) -> Option<String> {
+        // We write data to the shared store.
+        shared.insert("data".to_string(), json!("Some text content"));
+        None // Returning `None` can imply a default transition.
+    }
+}
+
+struct Summarize;
+impl Node for Summarize {
+    fn prep(&self, shared: &SharedStore) -> String {
+        // We read data from the shared store.
+        shared.get("data").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn exec(&self, prep_res: String) -> String {
+        // Call LLM to summarize.
+        let prompt = format!("Summarize: {}", prep_res);
+        call_llm(&prompt)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: String, exec_res: String) -> Option<String> {
+        // We write the summary to the shared store.
+        shared.insert("summary".to_string(), json!(exec_res));
+        Some("default".to_string())
+    }
+}
+
+fn setup_and_run_flow() {
+    let load_data = Arc::new(LoadData);
+    let summarize = Arc::new(Summarize);
+
+    // In Rust, `>>` is not overloadable for this. A builder pattern is idiomatic.
+    let flow = Flow::start_with(load_data).on_default(summarize);
+
+    let mut shared = HashMap::new();
+    flow.run(&mut shared);
+}
+```
+
+Here:
+- `LoadData` writes to `shared["data"]`.
+- `Summarize` reads from `shared["data"]`, summarizes, and writes to `shared["summary"]`.
+
+---
+
+## 2. Params
+
+**Params** let you store *per-Node* or *per-Flow* config that doesn't need to live in the shared store. They are:
+- **Immutable** during a Node's run cycle (i.e., they don't change mid-`prep->exec->post`).
+- **Set** via a `set_params()` method.
+- **Cleared** and updated each time a parent Flow calls it.
+
+> Only set the uppermost Flow params because others will be overwritten by the parent Flow.
+>
+> If you need to set child node params, see [Batch](mdc:./batch.md).
+{: .warning }
+
+Typically, **Params** are identifiers (e.g., file name, page number). Use them to fetch the task you assigned or write to a specific part of the shared store.
+
+### Example
+
+```rust
+use std::collections::HashMap;
+use std::sync::Arc;
+use serde_json::{json, Value};
+
+// Assumed types and traits.
+type SharedStore = HashMap<String, Value>;
+type Params = HashMap<String, String>;
+
+// 1) Create a Node that uses params.
+struct SummarizeFile;
+impl Node for SummarizeFile {
+    fn prep(&self, shared: &SharedStore, params: &Params) -> String {
+        // Access the node's param.
+        let filename = &params["filename"];
+        shared["data"][filename].as_str().unwrap_or("").to_string()
+    }
+
+    fn exec(&self, prep_res: String) -> String {
+        let prompt = format!("Summarize: {}", prep_res);
+        call_llm(&prompt)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: String, exec_res: String, params: &Params) -> Option<String> {
+        let filename = &params["filename"];
+        let summaries = shared.entry("summary".to_string()).or_insert(json!({}));
+        summaries[filename] = json!(exec_res);
+        Some("default".to_string())
+    }
+}
+
+fn run_with_params() {
+    let mut shared: SharedStore = HashMap::from([(
+        "data".to_string(),
+        json!({
+            "doc1.txt": "Content of document 1.",
+            "doc2.txt": "Content of document 2."
+        })
+    )]);
+
+    // 2) Create a node instance.
+    let node = SummarizeFile;
+
+    // 3) Set Node params directly (for testing).
+    let params1 = HashMap::from([("filename".to_string(), "doc1.txt".to_string())]);
+    // Assuming the `run` method on a node accepts params.
+    node.run(&mut shared, &params1);
+
+    // 4) Create a Flow.
+    let mut flow = Flow::start_with(Arc::new(node));
+
+    // 5) Set Flow params (overwrites node params).
+    let params2 = HashMap::from([("filename".to_string(), "doc2.txt".to_string())]);
+    flow.set_params(params2);
+    flow.run(&mut shared); // The node summarizes doc2, not doc1.
+}
+```

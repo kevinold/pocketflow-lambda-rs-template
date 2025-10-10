@@ -1,0 +1,244 @@
+---
+description: Guidelines for using PocketFlow, Utility Function, Text-to-Speech
+globs:
+alwaysApply: false
+---
+# Text-to-Speech
+
+| **Service**          | **Free Tier**         | **Pricing Model**                                            | **Rust Crate(s) / Docs**                                            |
+|----------------------|-----------------------|--------------------------------------------------------------|---------------------------------------------------------------------|
+| **Amazon Polly**     | 5M std + 1M neural   | ~$4 /M (std), ~$16 /M (neural) after free tier               | [`aws-sdk-polly`](https://docs.rs/aws-sdk-polly)                     |
+| **Google Cloud TTS** | 4M std + 1M WaveNet  | ~$4 /M (std), ~$16 /M (WaveNet) pay-as-you-go                | [`google-cloud-texttospeech`](https://docs.rs/google-cloud-texttospeech-v1) |
+| **Azure TTS**        | 500K neural ongoing  | ~$15 /M (neural), discount at higher volumes                 | [`microsoft-cognitiveservices-speech`](https://docs.rs/microsoft-cognitiveservices-speech) |
+| **IBM Watson TTS**   | 10K chars Lite plan  | ~$0.02 /1K (i.e. ~$20 /M). Enterprise options available       | [API Docs](https://cloud.ibm.com/apidocs/text-to-speech) (manual `reqwest`) |
+| **ElevenLabs**       | 10K chars monthly    | From ~$5/mo (30K chars) up to $330/mo (2M chars). Enterprise  | [API Docs](https://elevenlabs.io/docs/api-reference) (manual `reqwest`) |
+
+## Example Rust Code
+
+### Amazon Polly
+
+This example uses the official AWS SDK for Rust.
+
+**Cargo.toml Dependencies:**
+```toml
+[dependencies]
+aws-config = "1.1"
+aws-sdk-polly = "1.15"
+tokio = { version = "1", features = ["full"] }
+```
+
+**Rust Implementation:**
+```rust
+use aws_config::meta::region::RegionProviderChain;
+use aws_sdk_polly::{primitives::Blob, Client};
+use std::error::Error;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+
+async fn synthesize_with_polly(text: &str) -> Result<(), Box<dyn Error>> {
+    let region_provider = RegionProviderChain::default_provider().or_else("us-east-1");
+    let config = aws_config::from_env().region(region_provider).load().await;
+    let client = Client::new(&config);
+
+    let resp = client
+        .synthesize_speech()
+        .text(text)
+        .output_format(aws_sdk_polly::types::OutputFormat::Mp3)
+        .voice_id(aws_sdk_polly::types::VoiceId::Joanna) // Example voice
+        .send()
+        .await?;
+
+    // Extract the audio stream and write it to a file.
+    if let Some(audio_stream) = resp.audio_stream {
+        let mut file = File::create("polly.mp3").await?;
+        file.write_all(&audio_stream.into_inner()).await?;
+        println!("Successfully saved polly.mp3");
+    }
+    Ok(())
+}
+```
+
+### Google Cloud TTS
+
+This example uses the official Google Cloud client for Rust, which works over gRPC.
+
+**Cargo.toml Dependencies:**
+```toml
+[dependencies]
+google-cloud-texttospeech-v1 = "0.2.1"
+google-cloud-auth = "0.10.0"
+tokio = { version = "1", features = ["full"] }
+```
+
+**Rust Implementation:**
+```rust
+use google_cloud_texttospeech_v1::{
+    client::TextToSpeechClient,
+    api::{AudioConfig, AudioEncoding, SynthesisInput, SynthesizeSpeechRequest, VoiceSelectionParams},
+};
+use google_cloud_auth::project::ProjectAuthenticator;
+use google_cloud_auth::token::DefaultTokenSourceProvider;
+use std::error::Error;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+
+async fn synthesize_with_google(text: &str) -> Result<(), Box<dyn Error>> {
+    // Authentication setup
+    let token_provider = DefaultTokenSourceProvider::new(Default::default()).await?;
+    let authenticator = ProjectAuthenticator::new(token_provider).await?;
+    let mut client = TextToSpeechClient::new(authenticator).await?;
+
+    // Build the request
+    let request = SynthesizeSpeechRequest {
+        input: Some(SynthesisInput {
+            input_source: Some(google_cloud_texttospeech_v1::api::synthesis_input::InputSource::Text(text.to_string())),
+        }),
+        voice: Some(VoiceSelectionParams {
+            language_code: "en-US".to_string(),
+            ..Default::default()
+        }),
+        audio_config: Some(AudioConfig {
+            audio_encoding: AudioEncoding::Mp3 as i32,
+            ..Default::default()
+        }),
+    };
+
+    // Synthesize speech and save to file
+    let response = client.synthesize_speech(request).await?;
+    let mut file = File::create("gcloud_tts.mp3").await?;
+    file.write_all(&response.into_inner().audio_content).await?;
+    println!("Successfully saved gcloud_tts.mp3");
+    Ok(())
+}
+```
+
+### Azure TTS
+
+This example uses the official Microsoft Cognitive Services Speech SDK for Rust.
+
+**Cargo.toml Dependencies:**
+```toml
+[dependencies]
+microsoft-cognitiveservices-speech = "0.1"
+tokio = { version = "1", features = ["full"] }
+```
+
+**Rust Implementation:**
+```rust
+use microsoft_cognitiveservices_speech::{
+    audio::AudioConfig,
+    speech::{SpeechConfig, SpeechSynthesizer},
+};
+use std::env;
+use std::error::Error;
+
+async fn synthesize_with_azure(text: &str) -> Result<(), Box<dyn Error>> {
+    let subscription = env::var("AZURE_TTS_KEY")?;
+    let region = env::var("AZURE_TTS_REGION")?;
+
+    let speech_config = SpeechConfig::from_subscription(subscription, region)?;
+    let audio_config = AudioConfig::from_wav_file_output("azure_tts.wav")?;
+    let synthesizer = SpeechSynthesizer::from_config(speech_config, Some(audio_config))?;
+
+    println!("Synthesizing text: '{}'", text);
+    synthesizer.speak_text_async(text).await?;
+    println!("Successfully saved azure_tts.wav");
+    Ok(())
+}
+```
+
+### IBM Watson TTS
+This example uses the `reqwest` crate to make a direct API call.
+
+**Cargo.toml Dependencies:**
+```toml
+[dependencies]
+reqwest = "0.11"
+tokio = { version = "1", features = ["full"] }
+serde_json = "1.0"
+```
+
+**Rust Implementation:**
+```rust
+use reqwest::Client;
+use serde_json::json;
+use std::env;
+use std::error::Error;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+
+async fn synthesize_with_ibm(text: &str) -> Result<(), Box<dyn Error>> {
+    let api_key = env::var("IBM_API_KEY")?;
+    let service_url = env::var("IBM_SERVICE_URL")?;
+
+    // IBM Watson may require an IAM token. This example assumes direct API key auth if supported,
+    // or that you handle token acquisition separately. For simplicity, we use the key directly.
+    let client = Client::new();
+    let url = format!("{}/v1/synthesize?voice=en-US_AllisonV3Voice", service_url);
+
+    let audio_bytes = client
+        .post(&url)
+        .basic_auth("apikey", Some(api_key))
+        .header("Content-Type", "application/json")
+        .header("Accept", "audio/mp3")
+        .json(&json!({ "text": text }))
+        .send()
+        .await?
+        .bytes()
+        .await?;
+
+    let mut file = File::create("ibm_tts.mp3").await?;
+    file.write_all(&audio_bytes).await?;
+    println!("Successfully saved ibm_tts.mp3");
+    Ok(())
+}
+```
+
+### ElevenLabs
+
+This example uses `reqwest` for a direct API call to ElevenLabs.
+
+**Cargo.toml Dependencies:**
+```toml
+[dependencies]
+reqwest = "0.11"
+tokio = { version = "1", features = ["full"] }
+serde_json = "1.0"
+```
+
+**Rust Implementation:**
+```rust
+use reqwest::Client;
+use serde_json::json;
+use std::env;
+use std::error::Error;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+
+async fn synthesize_with_elevenlabs(text: &str) -> Result<(), Box<dyn Error>> {
+    let api_key = env::var("ELEVENLABS_KEY")?;
+    let voice_id = "21m00Tcm4TlvDq8ikWAM"; // An example voice ID for "Rachel"
+    let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{}", voice_id);
+
+    let client = Client::new();
+    let audio_bytes = client
+        .post(&url)
+        .header("xi-api-key", api_key)
+        .json(&json!({
+            "text": text,
+            "voice_settings": {
+                "stability": 0.75,
+                "similarity_boost": 0.75
+            }
+        }))
+        .send()
+        .await?
+        .bytes()
+        .await?;
+
+    let mut file = File::create("elevenlabs.mp3").await?;
+    file.write_all(&audio_bytes).await?;
+    println!("Successfully saved elevenlabs.mp3");
+    Ok(())
+}
+```

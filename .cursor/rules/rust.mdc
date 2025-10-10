@@ -1,0 +1,186 @@
+---
+description: A comprehensive guide to writing idiomatic, robust, and performant Rust code, focusing on best practices for error handling, iteration, memory management, and code organization.
+globs:
+  - "**/*.rs"
+alwaysApply: false
+---
+
+# Idiomatic Rust Coding Guidelines
+
+This document outlines the core patterns and practices for writing high-quality Rust code. By following these rules, you will produce code that is not only correct but also readable, efficient, and leverages Rust's powerful features for safety and performance.
+
+---
+
+### 1. Handle `Option` and `Result` Gracefully
+
+Avoid using `.unwrap()` or `.expect()` in production code. These methods are convenient for prototypes and tests, but they panic on `None` or `Err` variants, leading to abrupt program termination. Robust applications should handle recoverable errors explicitly.
+
+**Guidelines:**
+
+-   Use pattern matching (`match`, `if let`) to handle different variants.
+-   Use the question mark operator (`?`) to propagate errors up the call stack. This is the most idiomatic way to handle results in functions that can fail.
+-   Use combinators like `map`, `and_then`, and `or_else` for concise, functional-style error handling.
+
+**Example:**
+
+```rust
+// Bad: Panics if the file doesn't exist or parsing fails.
+fn bad_example() -> i32 {
+    let content = std::fs::read_to_string("numbers.txt").unwrap();
+    let number = content.trim().parse::<i32>().expect("should be a number");
+    number * 2
+}
+
+// Good: Propagates errors to the caller using the `?` operator.
+fn good_example() -> Result<i32, Box<dyn std::error::Error>> {
+    let content = std::fs::read_to_string("numbers.txt")?;
+    let number = content.trim().parse::<i32>()?;
+    Ok(number * 2)
+}
+```
+
+---
+
+### 2. Leverage Iterators for Expressive and Efficient Code
+
+Rust's iterators are a zero-cost abstraction that provides a powerful, declarative, and often more efficient way to process sequences of data compared to manual loops.
+
+**Guidelines:**
+
+-   Prefer iterator chains (`.map()`, `.filter()`, `.collect()`, etc.) over manual `for` loops for data transformation.
+-   Use `for_each` only for its side effects; it consumes the iterator and doesn't allow for further chaining.
+-   While `fold` is powerful, consider if a more specific method like `sum()`, `product()`, or `count()` would be more readable. For complex accumulations, a `for` loop can sometimes be clearer than a complicated `fold`.
+
+**Example:**
+
+```rust
+// Bad: Manual, imperative loop is more verbose and error-prone.
+fn bad_example(numbers: &[i32]) -> i32 {
+    let mut acc = 0;
+    for &num in numbers {
+        if num > 5 {
+            acc += num * 2;
+        }
+    }
+    acc
+}
+
+
+// Good: Declarative, concise, and leverages highly optimized iterator adapters.
+fn good_example(numbers: &[i32]) -> i32 {
+    numbers.iter()
+        .filter(|&&num| num > 5)
+        .map(|&num| num * 2)
+        .sum()
+}
+```
+
+---
+
+### 3. Prefer Borrowing Over Unnecessary Cloning
+
+The ownership and borrowing system is Rust's core strength. Fighting the borrow checker by liberally cloning data (`.clone()`) sidesteps this system and can lead to significant performance degradation from unnecessary heap allocations.
+
+**Guidelines:**
+
+-   Pass data by immutable (`&`) or mutable (`&mut`) reference whenever possible.
+-   Design functions to accept slices (`&str`, `&[T]`) instead of owned types (`String`, `Vec<T>`) to make them more flexible and avoid forcing callers to allocate.
+-   When shared ownership is required, use smart pointers like `Rc` (for single-threaded) or `Arc` (for multi-threaded) scenarios.
+
+**Example:**
+
+```rust
+// Bad: The function takes ownership, forcing the caller to clone the data
+// if it needs to be used again.
+fn bad_example(name: String) {
+    println!("Hello, {}!", name);
+}
+
+fn call_bad() {
+    let name = String::from("Alice");
+    bad_example(name.clone()); // Unnecessary clone
+    println!("Said hello to {}.", name);
+}
+
+// Good: The function borrows the data, avoiding clones and accepting a wider
+// range of types (e.g., String, &str).
+fn good_example(name: &str) {
+    println!("Hello, {}!", name);
+}
+
+fn call_good() {
+    let name = String::from("Alice");
+    good_example(&name); // Just pass a reference
+    println!("Said hello to {}.", name);
+}
+```
+
+---
+
+### 4. Use Explicit Imports for Clarity
+
+Glob imports (`use path::*;`) can pollute the namespace, making it unclear where a function or type originates. This harms readability and can lead to name conflicts.
+
+**Guidelines:**
+
+-   Import each item you need explicitly.
+-   The only common exception is importing a `prelude` module, which is explicitly designed for glob usage.
+
+**Example:**
+
+```rust
+// Bad: Where do `HashMap` and `HashSet` come from?
+use std::collections::*;
+
+// Good: It's immediately clear what is being used from `std::collections`.
+use std::collections::{HashMap, HashSet};
+```
+
+---
+
+### 5. Encapsulate `unsafe` Code
+
+The `unsafe` keyword is a powerful tool for low-level programming, but it requires you to manually uphold the safety invariants that the Rust compiler normally guarantees. It should be used sparingly and cautiously.
+
+**Guidelines:**
+
+-   Only use `unsafe` when you have to perform an operation that the compiler cannot guarantee is safe (e.g., FFI, dereferencing raw pointers).
+-   Keep `unsafe` blocks as small as possible.
+-   Whenever you use `unsafe`, try to wrap it in a safe abstraction. The public API of your module should be safe to use, even if its implementation relies on an `unsafe` block internally. Add comments explaining *why* the code is safe.
+
+**Example:**
+
+```rust
+// Bad: Leaking `unsafe` logic into other parts of the codebase.
+fn bad_example() {
+    let mut num = 5;
+
+    let r1 = &num as *const i32;
+    let r2 = &mut num as *mut i32;
+
+    // This is undefined behavior because we have a mutable and immutable
+    // reference to the same data at the same time.
+    unsafe {
+        println!("r1 is: {}", *r1);
+        *r2 = 6;
+        println!("r1 is now: {}", *r1);
+    }
+}
+
+// Good: A safe function provides a useful abstraction around an `unsafe` operation.
+// The `unsafe` block is small and its invariants are documented.
+fn good_example(slice: &mut [i32]) -> (&mut [i32], &mut [i32]) {
+    let len = slice.len();
+    let mid = len / 2;
+    let ptr = slice.as_mut_ptr();
+
+    // SAFE: The pointer is valid for `len` elements, and we are splitting it
+    // into two mutually exclusive, non-overlapping parts.
+    unsafe {
+        (
+            std::slice::from_raw_parts_mut(ptr, mid),
+            std::slice::from_raw_parts_mut(ptr.add(mid), len - mid),
+        )
+    }
+}
+```

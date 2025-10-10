@@ -1,0 +1,178 @@
+---
+description: Guidelines for using PocketFlow, Design Pattern, Agent
+globs:
+alwaysApply: false
+---
+# Agent
+
+Agent is a powerful design pattern in which nodes can take dynamic actions based on the context.
+
+
+
+## Implement Agent with Graph
+
+1. **Context and Action:** Implement nodes that supply context and perform actions.
+2. **Branching:** Use branching to connect each action node to an agent node. Use action to allow the agent to direct the [flow](../core_abstraction/flow.md) between nodes—and potentially loop back for multi-step.
+3. **Agent Node:** Provide a prompt to decide action—for example:
+
+```rust
+f"""
+### CONTEXT
+Task: {task_description}
+Previous Actions: {previous_actions}
+Current State: {current_state}
+
+### ACTION SPACE
+[1] search
+  Description: Use web search to get results
+  Parameters:
+    - query (str): What to search for
+
+[2] answer
+  Description: Conclude based on the results
+  Parameters:
+    - result (str): Final answer to provide
+
+### NEXT ACTION
+Decide the next action based on the current context and available action space.
+Return your response in the following format:
+
+```yaml
+thinking: |
+
+action:
+parameters:
+    :
+```"""
+```
+
+The core of building **high-performance** and **reliable** agents boils down to:
+
+1. **Context Management:** Provide *relevant, minimal context.* For example, rather than including an entire chat history, retrieve the most relevant via [RAG](mdc:./rag.md). Even with larger context windows, LLMs still fall victim to ["lost in the middle"](https://arxiv.org/abs/2307.03172), overlooking mid-prompt content.
+
+2. **Action Space:** Provide *a well-structured and unambiguous* set of actions—avoiding overlap like separate `read_databases` or  `read_csvs`. Instead, import CSVs into the database.
+
+## Example Good Action Design
+
+- **Incremental:** Feed content in manageable chunks (500 lines or 1 page) instead of all at once.
+
+- **Overview-zoom-in:** First provide high-level structure (table of contents, summary), then allow drilling into details (raw texts).
+
+- **Parameterized/Programmable:** Instead of fixed actions, enable parameterized (columns to select) or programmable (SQL queries) actions, for example, to read CSV files.
+
+- **Backtracking:** Let the agent undo the last step instead of restarting entirely, preserving progress when encountering errors or dead ends.
+
+## Example: Search Agent
+
+This agent:
+1. Decides whether to search or answer
+2. If searches, loops back to decide if more search needed
+3. Answers when enough context gathered
+
+```rust
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// Assume Node, Flow, and utility functions `call_llm`, `search_web` are defined.
+// SharedStore is a type alias for HashMap<String, Value>.
+
+#[derive(Deserialize)]
+struct LlmDecision {
+    action: String,
+    reason: String,
+    search_term: Option<String>,
+}
+
+struct DecideAction;
+impl Node for DecideAction {
+    fn prep(&self, shared: &SharedStore) -> (String, String) {
+        let context = shared.get("context").map_or("No previous search".to_string(), |v| v.to_string());
+        let query = shared.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+        (query, context)
+    }
+
+    fn exec(&self, inputs: (String, String)) -> Result<LlmDecision, Box<dyn std::error::Error>> {
+        let (query, context) = inputs;
+        let prompt = format!(
+            "Given input: {}\nPrevious search results: {}\nShould I: 1) Search web for more info 2) Answer with current knowledge\nOutput in yaml:\n```yaml\naction: search/answer\nreason: why this action\nsearch_term: search phrase if action is search\n```",
+            query, context
+        );
+        let resp = call_llm(&prompt)?;
+        let yaml_str = resp.split("```yaml").nth(1).and_then(|s| s.split("```").next()).unwrap_or("");
+        let result: LlmDecision = serde_yaml::from_str(yaml_str)?;
+        Ok(result)
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: (String, String), exec_res: LlmDecision) -> Option<String> {
+        if exec_res.action == "search" {
+            shared.insert("search_term".to_string(), json!(exec_res.search_term));
+        }
+        Some(exec_res.action)
+    }
+}
+
+struct SearchWeb;
+impl Node for SearchWeb {
+    fn prep(&self, shared: &SharedStore) -> String {
+        shared.get("search_term").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn exec(&self, search_term: String) -> Value {
+        search_web(&search_term) // Assuming this returns a JSON Value
+    }
+
+    fn post(&self, shared: &mut SharedStore, prep_res: String, exec_res: Value) -> Option<String> {
+        let context = shared.entry("context".to_string()).or_insert_with(|| json!([]));
+        if let Some(array) = context.as_array_mut() {
+            array.push(json!({
+                "term": prep_res,
+                "result": exec_res,
+            }));
+        }
+        Some("decide".to_string())
+    }
+}
+
+struct DirectAnswer;
+impl Node for DirectAnswer {
+     fn prep(&self, shared: &SharedStore) -> (String, String) {
+        let query = shared.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+        let context = shared.get("context").map_or("".to_string(), |v| v.to_string());
+        (query, context)
+    }
+
+    fn exec(&self, inputs: (String, String)) -> String {
+        let (query, context) = inputs;
+        call_llm(&format!("Context: {}\nAnswer: {}", context, query)).unwrap_or_default()
+    }
+
+    fn post(&self, shared: &mut SharedStore, _prep_res: (String, String), exec_res: String) -> Option<String> {
+       println!("Answer: {}", exec_res);
+       shared.insert("answer".to_string(), json!(exec_res));
+       None
+    }
+}
+
+fn setup_agent_flow() {
+    // Connect nodes
+    let decide = Arc::new(DecideAction);
+    let search = Arc::new(SearchWeb);
+    let answer = Arc::new(DirectAnswer);
+
+    let mut flow = Flow::start_with(decide.clone())
+        .on("search", search.clone())
+        .on("answer", answer);
+
+    // Loop back
+    flow.add_transition(search, "decide", decide);
+
+    let mut shared = SharedStore::from([
+        ("query".to_string(), json!("Who won the Nobel Prize in Physics 2024?"))
+    ]);
+
+    flow.run(&mut shared);
+}
+
+```

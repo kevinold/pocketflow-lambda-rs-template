@@ -1,0 +1,231 @@
+---
+description: Guidelines for using PocketFlow, Utility Function, LLM Wrapper
+globs:
+alwaysApply: false
+---
+# LLM Wrappers
+
+While there are comprehensive Rust crates like [async-openai](https://github.com/64bit/async-openai), you can also build minimal wrappers using standard libraries like `reqwest` for HTTP requests, `serde` for serialization/deserialization, and `tokio` for async operations.
+
+Here, we provide some minimal example implementations.
+
+### 1. OpenAI
+
+This example uses `reqwest` to call the OpenAI Chat Completions API.
+
+**Cargo.toml dependencies:**
+```toml
+[dependencies]
+reqwest = { version = "0.11", features = ["json"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+```
+
+**Rust Implementation:**
+```rust
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::error::Error;
+
+#[derive(Serialize, Clone)]
+struct ChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct ChatRequest {
+    model: String,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatMessage,
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    choices: Vec<ChatChoice>,
+}
+
+async fn call_llm(prompt: &str) -> Result<String, Box<dyn Error>> {
+    let api_key = env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY must be set");
+    let client = Client::new();
+
+    let request_body = ChatRequest {
+        model: "gpt-4o".to_string(),
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+        }],
+    };
+
+    let res = client
+        .post("https://api.openai.com/v1/chat/completions")
+        .bearer_auth(api_key)
+        .json(&request_body)
+        .send()
+        .await?;
+
+    if res.status().is_success() {
+        let chat_response = res.json::<ChatResponse>().await?;
+        if let Some(choice) = chat_response.choices.into_iter().next() {
+            Ok(choice.message.content)
+        } else {
+            Err("No content received from API".into())
+        }
+    } else {
+        let error_body = res.text().await?;
+        Err(format!("API error: {}", error_body).into())
+    }
+}
+
+// Example usage:
+// #[tokio::main]
+// async fn main() {
+//     match call_llm("How are you?").await {
+//         Ok(response) => println!("Response: {}", response),
+//         Err(e) => eprintln!("Error: {}", e),
+//     }
+// }
+```
+
+> Store the API key in an environment variable like `OPENAI_API_KEY` for security.
+> {: .best-practice }
+
+### 2. Other APIs (Claude, Google, Azure, etc.)
+
+The pattern for calling other LLM APIs is very similar:
+1.  Define request and response structs that match the provider's API documentation.
+2.  Use `reqwest` to send an HTTP POST request to the correct endpoint.
+3.  Include the necessary authentication headers (e.g., `x-api-key` for Anthropic, or different bearer tokens).
+4.  Serialize your request struct to JSON and deserialize the response.
+
+### 3. Ollama (Local LLM)
+For local models via Ollama, you can use a dedicated crate or `reqwest`.
+
+**Cargo.toml dependencies:**
+```toml
+[dependencies]
+ollama-rs = "0.1"
+tokio = { version = "1", features = ["full"] }
+```
+
+**Rust Implementation:**
+```rust
+use ollama_rs::{Ollama, generation::completion::request::GenerationRequest};
+use std::error::Error;
+
+async fn call_ollama(prompt: &str) -> Result<String, Box<dyn Error>> {
+    let ollama = Ollama::default();
+    let model = "llama2".to_string();
+
+    let res = ollama.generate(GenerationRequest::new(model, prompt.to_string())).await?;
+
+    Ok(res.response)
+}
+```
+
+## Improvements
+Feel free to enhance your `call_llm` function as needed. Here are examples:
+
+- **Handle chat history**:
+
+Modify the `call_llm` function to accept a slice of `ChatMessage` structs.
+
+```rust
+// In call_llm function signature:
+async fn call_llm_with_history(messages: &[ChatMessage]) -> Result<String, Box<dyn Error>> {
+    // ... same as before
+    let request_body = ChatRequest {
+        model: "gpt-4o".to_string(),
+        messages: messages.to_vec(),
+    };
+    // ... same as before
+    Ok("mock".to_string())
+}
+```
+
+- **Add in-memory caching**:
+
+Use the `cached` crate, which provides macros for function caching, similar to Python's `lru_cache`.
+
+**Cargo.toml dependencies:**
+```toml
+[dependencies]
+cached = "0.4"
+```
+
+**Rust Implementation:**
+```rust
+use cached::proc_macro::cached;
+use std::time::Duration;
+
+#[cached(size = 1000, time = 3600, result = true)]
+async fn call_llm_cached(prompt: String) -> Result<String, String> {
+    // Your actual LLM call logic here.
+    // Note: The `cached` macro requires the function to return a type that implements Clone.
+    // That's why we return Result<String, String> instead of Result<String, Box<dyn Error>>.
+    // call_llm(&prompt).await.map_err(|e| e.to_string())
+    Ok(format!("Response for: {}", prompt)) // Placeholder
+}
+```
+
+> ⚠️ Caching conflicts with Node retries, as retries on a cached function will always yield the same (potentially failed) result.
+>
+> To address this, you could bypass the cache when retrying.
+{: .warning }
+
+
+```rust
+// Assume this is a method within your Node implementation.
+// fn exec(&self, text: &str) -> Result<String, Box<dyn Error>> {
+//     let runtime = tokio::runtime::Runtime::new()?;
+//     if self.cur_retry == 0 {
+//         // First attempt, use the cache.
+//         runtime.block_on(call_llm_cached(text.to_string()))
+//             .map_err(|e| e.into())
+//     } else {
+//         // Subsequent retries, bypass the cache.
+//         // This requires having a non-cached version of the function.
+//         runtime.block_on(call_llm(text))
+//     }
+// }
+```
+
+- **Enable logging**:
+
+Use the `log` crate facade with an implementation like `env_logger`.
+
+**Cargo.toml dependencies:**
+```toml
+[dependencies]
+log = "0.4"
+env_logger = "0.9"
+```
+
+**Rust Implementation:**
+```rust
+use log::{info, error};
+use std::error::Error;
+
+async fn call_llm_with_logging(prompt: &str) -> Result<String, Box<dyn Error>> {
+    info!("Sending prompt to LLM: {}", prompt);
+    let result = call_llm(prompt).await;
+    match &result {
+        Ok(_) => {
+            info!("Received response from LLM.");
+        },
+        Err(e) => {
+            error!("LLM call failed: {}", e);
+        }
+    }
+    result
+}
+
+// In your main function, initialize the logger:
+// env_logger::init();
+```
